@@ -1,0 +1,799 @@
+#include <Arduino.h>
+#include <atomic>
+#include <esp_http_client.h>
+#include <esp_crt_bundle.h>
+#include <esp_timer.h>
+#include <esp_random.h>
+#include <sys/time.h>
+#include <U8g2lib.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <time.h>
+#include <esp_sntp.h>
+#include <freertos/semphr.h>
+
+// a1 | 30 针 ESP32-WROOM-32 + ST7789 240x240 + 4x4 薄膜键盘
+// 屏幕 CS/DC/SDA/SCL/RST = 19/21/23/18/22。人体感应 D27，测距 D26/D25。
+// 键盘行 D17 D16 D14 D13，列 D34 D4 D32 D33。D34 经 10 kΩ 上拉到固定 3.3 V。
+// 上电直接显示网络页。串口 115200 发送 m 可手动测距。
+// A/B 编辑，数字输入厘米，# 清空，D 保存，* 取消，C 切页。
+// 配置好 WiFi、热点及独立管理密码后再烧录，不要把真实密码贴到聊天里。
+
+// 示例配置。只在仓库外的个人草稿中填写网络参数和令牌。
+// 只用一个网络时第二组留空。局域网用户名 admin，管理密码至少 8 位。云端 viewer 密码只用于手机登录。
+const char *NET_NAME[]={"YOUR_WIFI",""};
+const char *NET_PASS[]={"YOUR_WIFI_PASSWORD",""};
+const char ADMIN_PASS[]="CHANGE_ME";
+const char CLOUD_URL[]="https://iot.example.com/api/v1/report";
+const char CLOUD_TOKEN[]="REPLACE_WITH_A1_TOKEN";
+struct CloudEvent {
+  int64_t up,utc;
+  uint32_t seq;
+  uint16_t mm;
+  bool manual,estimated;
+};
+QueueHandle_t cloudQ=0;
+std::atomic<uint32_t> cloudCount{0};
+
+// 行宽按字库的实际前进宽度计算，换行符不占 100 字额度。
+struct LinePlan {
+  uint16_t code[112];
+  uint8_t advance[112];
+  uint8_t begin[12], end[12];
+  int rows=0, scale=1;
+};
+
+struct OldSettings { int a,b; char message[49]; };
+struct Settings {
+  int a=30, b=150;
+  char message[312]="欢迎光临";
+};
+struct Reading {
+  uint16_t hitDistanceMm=0;
+  bool hitManual=false;
+  uint32_t count=0, hits=0, errors=0, hitAt=0, warmLeft=30;
+  float cm=0;
+  bool high=false, welcome=false, locked=false;
+  const char *result="WAITING";
+};
+Settings cfg;
+SemaphoreHandle_t editLock;
+volatile bool ntpReady=false;
+volatile uint32_t ntpStarted=0;
+QueueHandle_t settingsQ;
+Preferences prefs;
+bool storageReady=false;
+WebServer web(80);
+volatile bool serving=false;
+static u8g2_t validator;
+static uint8_t checkBits[960];
+
+const char PAGE[] PROGMEM = R"web(<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>纳物系统 · 本地管理</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff4f4;color:#153543;font:16px system-ui,sans-serif}main{max-width:540px;margin:auto;padding:24px 16px}header,.line{display:flex;justify-content:space-between;align-items:center;gap:10px}
+h1,h2,p{margin:0}h1{font-size:23px}h2{font-size:17px;margin-bottom:14px}small,#link{font-size:13px;color:#52717b}
+section{padding:20px;border-radius:18px;background:white;margin:16px 0}#live{background:#103b47;color:white}#live small{color:#b6dedb}#cm{font-size:38px;font-weight:650;margin:7px 0}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);border-top:1px solid #42606b;margin-top:18px;padding-top:16px}b{display:block;font-size:24px;margin-top:5px}
+label{flex:1;min-width:0;display:block;font-size:14px}input,textarea,button{font:inherit;width:100%;padding:12px;border-radius:10px}input,textarea{display:block;border:1px solid #c9dada;background:#f8fbfb;margin:6px 0 14px;font-size:16px}button{background:#007567;color:white;font-weight:600;border:0;margin:16px 0 6px}button:disabled{opacity:.45}#notice{font-size:14px;min-height:21px}textarea{resize:vertical;line-height:1.55;font-size:16px;margin:6px 0}#active{overflow-wrap:anywhere;white-space:pre-wrap;display:block}#meter{display:block;text-align:right;margin-bottom:8px}#notice{padding:4px 0}#result{font-size:14px}
+</style><main>
+<header><h1>纳物系统</h1><span id="link">正在连接</span></header>
+<section id="live"><div class="line"><small>最近一次测距</small><small id="pir"></small></div>
+<div id="cm">—</div><div id="result"></div>
+<div class="stats"><div><small>成功 Count</small><b id="count">—</b></div><div><small>命中 Hits</small><b id="hits">—</b></div><div><small>失败 Errors</small><b id="errors">—</b></div></div></section>
+<small>命中包含在成功次数内。统计从本次开机开始，含串口手动测距。</small>
+<section><h2>触发与显示</h2><form id="edit">
+<div class="line"><label>下限 A（cm）<input id="a" type="number" min="2" max="399" required></label><label>上限 B（cm）<input id="b" type="number" min="3" max="400" required></label></div>
+<label>欢迎文字<textarea id="msg" rows="5" maxlength="111" required placeholder="每行文字居中显示，按回车可换行"></textarea></label><small id="meter">0 / 100</small>
+<small>最多 100 个字符，含空格和标点，换行不计。自动换行后最多 12 行。命中后显示 12 秒，从命中起 16 秒内暂停测距。</small>
+<button disabled id="save">保存到设备</button><p id="notice" role="status"></p></form><small id="active"></small></section>
+</main><script>
+const el=id=>document.getElementById(id), put=(id,v)=>el(id).textContent=v;
+let loaded=false,busy=false,dirty=false;
+el('edit').addEventListener('input',()=>{dirty=true});
+function meter(){
+ const n=Array.from(el('msg').value.replace(/[\r\n]/g,'')).length;
+ put('meter',n+' / 100');el('meter').style.color=n>100?'#ab301d':'';
+ return n;
+}
+el('msg').addEventListener('input',meter);
+async function call(url,options={}){
+ const c=new AbortController(),timer=setTimeout(()=>c.abort(),5000);
+ try{const r=await fetch(url,{...options,signal:c.signal,cache:'no-store'});
+ const t=await r.text();if(!r.ok)throw Error(t||'请求失败');return t}
+ finally{clearTimeout(timer)}
+}
+async function refresh(){
+ if(busy)return;busy=true;
+ try{
+ const [cm,count,hits,errors,warm,pir,result,a,b,...lines]=(await call('/status')).split('\n');
+ if(!lines.length)throw Error();
+ const msg=lines.join('\n');
+ put('link','设备在线');put('cm',+cm?cm+' cm':'—');
+ put('pir',+warm?'预热 '+warm+' 秒':+pir===2?'暂停测距':+pir?'红外高电平':'红外待机');
+ put('result',({'WAITING':'等待测距','IN RANGE':'测量时命中范围','OUTSIDE':'测量时超出范围','NO ECHO':'未收到回波','INVALID':'无效读数'})[result]||result);
+ put('count',count);put('hits',hits);put('errors',errors);
+ put('active','当前设置 · '+a+'–'+b+' cm · '+msg);
+ if(!loaded||!dirty){el('a').value=a;el('b').value=b;el('msg').value=msg;meter();loaded=true}
+ el('save').disabled=false;
+ }catch(e){put('link','连接中断 · 数据已暂停');el('save').disabled=true}
+ finally{busy=false}
+}
+el('edit').onsubmit=async e=>{
+ e.preventDefault();const a=el('a').value,b=el('b').value,msg=el('msg').value.trim();
+ if(+a>=+b)return put('notice','下限 A 必须小于上限 B');
+ if(meter()>100)return put('notice','最多 100 个字符，请缩短文字');
+ if(!msg)return put('notice','请输入欢迎文字');
+ el('save').disabled=true;
+ try{put('notice',await call('/save',{method:'POST',headers:{'X-Device-Edit':'1'},body:new URLSearchParams({a,b,msg})}));dirty=false;await refresh()}
+ catch(err){put('notice',err.message)}finally{el('save').disabled=false}
+};
+refresh();setInterval(refresh,2000);
+</script></html>)web";
+constexpr int PIR_IN = 27, TRIG_OUT = 26, ECHO_IN = 25;
+constexpr uint32_t WARM = 30000, WAIT_MS = 100, HOLD = 12000, LOCK_MS = 16000;
+Adafruit_ST7789 tft(19, 21, 23, 18, 22); // CS DC SDA SCL RST
+
+// U8g2 只负责内存中的文字绘制，ST7789 仍使用原来的软件 SPI。
+static u8g2_t textLayer;
+static u8x8_display_info_t textInfo;
+static uint8_t textBits[240 * 4];
+void initText() {
+  textInfo.tile_width=30;
+  textInfo.tile_height=4;
+  textInfo.pixel_width=240;
+  textInfo.pixel_height=32;
+  u8g2_GetU8x8(&textLayer)->display_info=&textInfo;
+  u8g2_SetupBuffer(&textLayer,textBits,4,u8g2_ll_hvline_vertical_top_lsb,U8G2_R0);
+  u8g2_SetFont(&textLayer,u8g2_font_wqy16_t_gb2312);
+  u8g2_SetFontMode(&textLayer,1);
+}
+
+bool wrapText(LinePlan &p,int size,int scale,int limit) {
+  p.rows=0;
+  p.scale=scale;
+  int start=0,width=0;
+  for(int i=0;i<=size;i++){
+    bool hard=i==size || p.code[i]=='\n';
+    if(hard || width+p.advance[i]>limit){
+      if(p.rows>=12 || (p.rows+1)*18*scale>228) return false;
+      p.begin[p.rows]=start;
+      p.end[p.rows++]=i;
+      start=i+(hard?1:0);
+      width=0;
+    }
+    if(!hard)width+=p.advance[i];
+  }
+  return true;
+}
+
+// 返回空指针代表可以完整显示。手机提交与屏幕绘制使用同一套规则。
+const char *planText(u8g2_t *font,const char *message,LinePlan &p){
+  if(!message || !*message)return "请输入欢迎文字";
+  const uint8_t *s=(const uint8_t*)message;
+  int size=0,chars=0,breaks=0;
+  bool visible=false;
+  while(*s){
+    unsigned c=*s++;
+    if(c>=128){
+      int extra=(c>=194 && c<=223)?1:(c>=224 && c<=239)?2:0;
+      if(!extra)return "请使用字库支持的中文、英文、数字或标点";
+      c&=(extra==1?31:15);
+      for(int i=0;i<extra;i++){
+        if((*s&192)!=128)return "文字编码有误";
+        c=(c<<6)|(*s++&63);
+      }
+      if(c<(extra==1?128U:2048U) || (c>=0xD800 && c<=0xDFFF))return "文字编码有误";
+    }
+    int advance=0;
+    if(c=='\n'){
+      if(++breaks>11)return "换行过多，请减少到 12 行以内";
+    }else{
+      if(++chars>100)return "最多 100 个字符，换行不计入字数";
+      if(c<32 || c==127 || (advance=u8g2_GetGlyphWidth(font,c))<=0)
+        return "有字库不支持的字符，请换用常用简体字或标点";
+      if(c!=32 && c!=0x3000)visible=true;
+    }
+    p.code[size]=c;
+    p.advance[size++]=advance;
+  }
+  if(!visible)return "请输入可见文字";
+  // 用户手动分行时，先尝试在不额外换行的前提下放大文字。
+  if(breaks){
+    for(int k=4;k>=1;k--){
+      if(wrapText(p,size,k,228/k) && p.rows==breaks+1)return nullptr;
+    }
+  }
+  // 超宽时再自动换行。短句优先单行显示。
+  for(int k=4;k>=1;k--){
+    int limit=228/k;
+    if(!wrapText(p,size,k,limit))continue;
+    int rows=p.rows;
+    if(k>=3 && rows>breaks+1 && wrapText(p,size,k-1,228/(k-1)) && p.rows==breaks+1)
+      return nullptr;
+    // 在不增加行数的前提下均衡各行宽度，避免末行只剩一两个字。
+    int lo=1,hi=limit;
+    for(int i=0;i<size;i++)if(p.advance[i]>lo)lo=p.advance[i];
+    while(lo<hi){
+      int mid=(lo+hi)/2;
+      if(wrapText(p,size,k,mid) && p.rows==rows)hi=mid;
+      else lo=mid+1;
+    }
+    wrapText(p,size,k,hi);
+    return nullptr;
+  }
+  return "自动换行后超过 12 行，请减少手动换行或缩短文字";
+}
+
+bool validMessage(const char *p){
+  LinePlan plan;
+  return planText(&validator,p,plan)==nullptr;
+}
+
+void drawWelcome(const char *message){
+  LinePlan p;
+  if(planText(&textLayer,message,p))return;
+  int k=p.scale;
+  int top=(240-p.rows*18*k)/2;
+  for(int line=0;line<p.rows;line++){
+    memset(textBits,0,sizeof(textBits));
+    int cursor=4;
+    for(int i=p.begin[line];i<p.end[line];i++){
+      u8g2_DrawGlyph(&textLayer,cursor,22,p.code[i]);
+      cursor+=p.advance[i];
+    }
+    int left=240,right=-1;
+    for(int x=0;x<240;x++){
+      if(textBits[x] || textBits[240+x] || textBits[480+x] || textBits[720+x]){
+        if(x<left)left=x;
+        right=x;
+      }
+    }
+    if(right<0)continue;
+    int x0=(240-(right-left+1)*k)/2;
+    int y0=top+line*18*k;
+    for(int y=0;y<32;y++){
+      int start=-1;
+      for(int x=left;x<=right+1;x++){
+        bool ink=x<=right && (textBits[(y/8)*240+x] & (1U<<(y%8)));
+        if(ink && start<0)start=x;
+        if(!ink && start>=0){
+          tft.fillRect(x0+(start-left)*k,y0+(y-7)*k,(x-start)*k,k,0xFFE0);
+          start=-1;
+        }
+      }
+    }
+  }
+}
+
+QueueHandle_t latest;
+
+
+int readCm(String value){
+  if(!value.length()||value.length()>3)return -1;
+  int v=0;
+  for(size_t i=0;i<value.length();++i){
+    if(value[i]<'0'||value[i]>'9') return -1;
+    v=10*v+value[i]-'0';
+  }
+  return v;
+}
+bool loginOK(){
+  web.sendHeader("Cache-Control","no-store");
+  web.sendHeader("X-Frame-Options","DENY");
+  if(web.authenticate("admin",ADMIN_PASS)) return true;
+  web.requestAuthentication(DIGEST_AUTH,"ESP32");
+  return false;
+}
+// 成功落盘后再更新队列。调用方持有 editLock，避免手机与键盘同时改写。
+bool commitSettings(const Settings &next){
+  if(!storageReady || prefs.putBytes("settings",&next,sizeof(next))!=sizeof(next))return false;
+  cfg=next;
+  xQueueOverwrite(settingsQ,&cfg);
+  return true;
+}
+
+void getStatus(){
+  if(!loginOK())return;
+  Reading s;
+  if(xQueuePeek(latest,&s,0)!=pdTRUE){web.send(503,"text/plain","Starting");return;}
+  Settings snapshot;
+  xQueuePeek(settingsQ,&snapshot,0);
+  char buf[512];
+  snprintf(buf,sizeof(buf),"%.1f\n%lu\n%lu\n%lu\n%lu\n%d\n%s\n%d\n%d\n%s",
+    s.cm,(unsigned long)s.count,(unsigned long)s.hits,(unsigned long)s.errors,
+    (unsigned long)s.warmLeft,(s.locked?2:(int)s.high),s.result,snapshot.a,snapshot.b,snapshot.message);
+  web.send(200,"text/plain; charset=utf-8",buf);
+}
+void saveSettings(){
+  if(!loginOK())return;
+  const char *type="text/plain; charset=utf-8";
+  if(web.header("X-Device-Edit")!="1"){web.send(403,type,"请从管理页面提交");return;}
+  Settings next;
+  next.a=readCm(web.arg("a"));next.b=readCm(web.arg("b"));
+  String m=web.arg("msg");m.replace("\r\n","\n");m.replace("\r","\n");m.trim();
+  if(next.a<2||next.b>400||next.a>=next.b){
+    web.send(400,type,"请输入整数，满足 2 ≤ A < B ≤ 400");return;
+  }
+  if(m.length()>=sizeof(next.message)||m.length()!=strlen(m.c_str())){
+    web.send(400,type,"输入过长或编码有误");return;
+  }
+  LinePlan plan;
+  const char *error=planText(&validator,m.c_str(),plan);
+  if(error){web.send(400,type,error);return;}
+  strcpy(next.message,m.c_str());
+  if(xSemaphoreTake(editLock,pdMS_TO_TICKS(1000))!=pdTRUE){
+    web.send(503,type,"设备忙，请重试");return;
+  }
+  bool ok=commitSettings(next);
+  xSemaphoreGive(editLock);
+  if(!ok){web.send(500,type,"保存失败，原设置保留");return;}
+  web.send(200,type,"已保存，下次测距生效");
+}
+void timeSynced(struct timeval *tv){
+  if(tv && tv->tv_sec>1700000000)ntpReady=true;
+}
+void networkTask(void*){
+  esp_sntp_set_time_sync_notification_cb(timeSynced);
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  const bool enabled=strlen(ADMIN_PASS)>=8 && strcmp(ADMIN_PASS,"CHANGE_ME")!=0;
+  if(!enabled)Serial.println("Set ADMIN_PASS to enable web access");
+  const char *headers[]={"X-Device-Edit"};
+  web.collectHeaders(headers,1);
+  web.on("/",HTTP_GET,[](){if(loginOK())web.send_P(200,"text/html; charset=utf-8",PAGE);});
+  web.on("/status",HTTP_GET,getStatus);
+  web.on("/save",HTTP_POST,saveSettings);
+  uint32_t attempt=0;
+  int index=0;
+  bool first=true,online=false;
+  for(;;){
+    bool connected=WiFi.status()==WL_CONNECTED && (uint32_t)WiFi.localIP()!=0;
+    if(connected){
+      if(!online){
+        online=true;
+        ntpStarted=millis();
+        ntpReady=false;
+        configTime(0,0,"ntp.aliyun.com","time.cloudflare.com","pool.ntp.org");
+        if(enabled){
+          web.begin();serving=true;
+          Serial.printf("Local URL http://%s:80/\n",WiFi.localIP().toString().c_str());
+        }
+      }
+      if(serving)web.handleClient();
+    }else{
+      if(online){
+        online=false;
+        ntpReady=false;
+        if(serving){serving=false;web.stop();}
+        attempt=millis();
+      }
+      if(first||millis()-attempt>=18000){
+        first=false;attempt=millis();
+        WiFi.disconnect(false,false);
+        delay(100);
+        WiFi.begin(NET_NAME[index],NET_PASS[index]);
+        Serial.printf("Trying network %d\n",index+1);
+        if(NET_NAME[1][0])index=1-index;
+      }
+    }
+    delay(5);
+  }
+}
+
+void sensors(void *) {
+  Reading s;
+  uint32_t boot=millis(), edge=0;
+  bool armed=false, pending=false, manual=false;
+  for (;;) {
+    uint32_t now=millis(), age=now-boot;
+    s.warmLeft=age<WARM ? (WARM-age+999)/1000 : 0;
+    bool high=digitalRead(PIR_IN);
+    if (high!=s.high) Serial.printf("PIR %d  warm=%lu s\n",high,(unsigned long)s.warmLeft);
+    s.high=high;
+    // 从命中起计时。12 秒后返回状态页，16 秒后才允许新测距。
+    // 暂停期间仍跟踪 PIR 电平，持续的高电平不会被当作新动作。
+    if (s.locked) {
+      uint32_t elapsed=now-s.hitAt;
+      s.welcome=elapsed<HOLD;
+      s.locked=elapsed<LOCK_MS;
+    }
+    if (!s.warmLeft && !high) armed=true;
+    if (s.locked && high) armed=false;
+    if (!s.locked && armed && high) {
+      armed=false;
+      pending=true;
+      edge=millis();
+      Serial.println("PIR rising -> wait 100 ms");
+    }
+    if (Serial.available()) {
+      char c=Serial.read();
+      if (!s.locked && (c=='m'||c=='M') && !pending) {
+        pending=true; manual=true; edge=millis();
+      }
+    }
+    if (pending && millis()-edge>=WAIT_MS) {
+      pending=false;
+      digitalWrite(TRIG_OUT,LOW);
+      delayMicroseconds(3);
+      uint32_t waited=millis()-edge;
+      digitalWrite(TRIG_OUT,HIGH);
+      delayMicroseconds(12);
+      digitalWrite(TRIG_OUT,LOW);
+      unsigned long us=pulseIn(ECHO_IN,HIGH,30000UL);
+      s.cm=us*0.01715f;
+      if (!us || s.cm<2 || s.cm>400) {
+        ++s.errors;
+        s.result=us?"INVALID":"NO ECHO";
+        s.cm=0;
+      } else {
+        ++s.count;
+        Settings limits;
+        xQueuePeek(settingsQ,&limits,0);
+        bool hit=s.cm>=limits.a && s.cm<=limits.b;
+        s.result=hit?"IN RANGE":"OUTSIDE";
+        if (hit) {
+          ++s.hits;
+          s.hitAt=millis();
+          s.hitManual=manual;
+          s.hitDistanceMm=uint16_t(s.cm*10.0f+0.5f);
+          s.welcome=true;
+          s.locked=true;
+          armed=false;
+        }
+      }
+      Serial.printf("%s wait=%lu ms echo=%lu us %.1f cm %s count=%lu hits=%lu errors=%lu\n",
+        manual?"MANUAL":"PIR",(unsigned long)waited,us,s.cm,s.result,
+        (unsigned long)s.count,(unsigned long)s.hits,(unsigned long)s.errors);
+      manual=false;
+    }
+
+    xQueueOverwrite(latest,&s);
+    vTaskDelay(1);
+  }
+}
+
+const uint8_t wirePin[8]={17,16,14,13,34,4,32,33}; // 行从上到下，列从左到右
+const char symbols[]="123A456B789C*0#D";
+// 位号与 wirePin 数组下标对应。公开版使用固定行列映射，不依赖旧的 NVS 校准值。
+constexpr uint8_t rows[4]={1,2,4,8};
+constexpr uint8_t cols[4]={16,32,64,128};
+void releasePin(int i){
+  pinMode(wirePin[i],wirePin[i]==34?INPUT:INPUT_PULLUP);
+}
+
+int wireCount(unsigned bits){return __builtin_popcount(bits);}
+// 所有线释放时先检查异常低电平。每轮仅拉低一根可输出的线。
+// 返回值高字节是空闲低电平，低字节是扫到的导通线。保留多线异常信息。
+uint16_t scanWires(){
+  uint8_t idle=0,mask=0;
+  for(int i=0;i<8;i++)if(digitalRead(wirePin[i])==LOW)idle|=1U<<i;
+  if(idle)return uint16_t(idle)<<8;
+  for(int i=0;i<8;i++){
+    if(wirePin[i]==34)continue;
+    pinMode(wirePin[i],OUTPUT_OPEN_DRAIN);
+    digitalWrite(wirePin[i],LOW);
+    delayMicroseconds(100);
+    for(int j=0;j<8;j++)
+      if(j!=i && digitalRead(wirePin[j])==LOW)mask|=(1U<<i)|(1U<<j);
+    releasePin(i);
+    delayMicroseconds(100);
+  }
+  return mask;
+}
+
+int keyIndex(uint8_t mask){
+  for(int r=0;r<4;r++)for(int c=0;c<4;c++)
+    if(mask==(rows[r]|cols[c]))return 4*r+c;
+  return -1;
+}
+
+
+int pageNo=0;
+char editing=0;
+char digits[4]={};
+int digitsUsed=0;
+const char *uiMessage="";
+uint32_t messageAt=0;
+bool keyReady=true;
+uint16_t rawLast=0, stableKey=0;
+uint32_t keyChanged=0;
+
+void notifyKey(const char *msg){
+  uiMessage=msg;
+  messageAt=millis();
+}
+
+void initKeypad(){
+  for(int i=0;i<8;i++)releasePin(i);
+}
+// 仅在全部松开后接收下一次按下。按住不连发。
+uint16_t nextPress(){
+  uint16_t raw=scanWires();
+  uint32_t now=millis();
+  if(raw!=rawLast){rawLast=raw;keyChanged=now;}
+  if(stableKey==raw || now-keyChanged<28)return 0;
+  stableKey=raw;
+  if(!raw){keyReady=true;return 0;}
+  if(!keyReady)return 0;
+  keyReady=false;
+  return raw;
+}
+
+void handleControl(char key){
+  uiMessage="";
+  if(key=='C'){editing=0;pageNo=(pageNo+1)%3;return;}
+  if(key=='*'){editing=0;return;}
+  if(key=='A'||key=='B'){
+    editing=key;
+    digitsUsed=0;digits[0]=0;
+    return;
+  }
+  if(!editing)return;
+  if(key=='#'){digitsUsed=0;digits[0]=0;return;}
+  if(key>='0' && key<='9'){
+    if(digitsUsed>=3){notifyKey("Max 3 digits");return;}
+    digits[digitsUsed++]=key;
+    digits[digitsUsed]=0;
+    return;
+  }
+  if(key!='D')return;
+  if(!digitsUsed){notifyKey("Enter a value");return;}
+  int value=atoi(digits);
+  if(value<2||value>400){notifyKey("Use 2-400 cm");return;}
+  if(xSemaphoreTake(editLock,pdMS_TO_TICKS(500))!=pdTRUE){
+    notifyKey("Busy - retry");return;
+  }
+  Settings next=cfg;
+  if(editing=='A')next.a=value;else next.b=value;
+  bool valid=next.a<next.b;
+  bool ok=valid && commitSettings(next);
+  xSemaphoreGive(editLock);
+  if(!valid){notifyKey("Need A < B");return;}
+  if(!ok){notifyKey("Save failed");return;}
+  editing=0;
+  notifyKey("Saved");
+}
+
+void handlePad(bool welcome){
+  uint16_t pressed=nextPress();
+  if(!pressed || welcome)return;
+  if(pressed>255 || wireCount(pressed)!=2){notifyKey("Check wiring");return;}
+  int idx=keyIndex((uint8_t)pressed);
+  if(idx<0){notifyKey("Check pin map");return;}
+  handleControl(symbols[idx]);
+}
+// 页面 0 网络，1 传感器，2 UTC+8。只在切换页面时清屏。
+constexpr uint16_t BG=0x0843, AQUA=0x07FF, GOLD=0xFFE0, INK=0xFFFF, DIM=0x9D55;
+char screenCache[8][40]={};
+int activeView=-1;
+void lineAt(int slot,int y,int size,uint16_t color,const char *str){
+  if(strcmp(screenCache[slot],str)==0)return;
+  snprintf(screenCache[slot],40,"%s",str);
+  tft.fillRect(0,y,240,8*size,BG);
+  int x=(240-(int)strlen(str)*6*size)/2;
+  tft.setCursor(x>0?x:0,y);
+  tft.setTextSize(size);
+  tft.setTextColor(color);
+  tft.print(str);
+}
+
+// 上传任务与 TFT、测距及本地 Web 各自独立。按本次启动生成唯一标识。
+int64_t cloudUp(){return esp_timer_get_time()/1000LL;}
+int64_t cloudUTC(){
+  timeval tv{};
+  gettimeofday(&tv,nullptr);
+  return int64_t(tv.tv_sec)*1000LL+tv.tv_usec/1000;
+}
+void recordWelcome(const Reading &r,int64_t up,int64_t epoch){
+  if(!cloudQ)return;
+  CloudEvent e{};
+  e.seq=++cloudCount;
+  e.up=up; e.utc=epoch; e.estimated=!epoch;
+  e.mm=r.hitDistanceMm; e.manual=r.hitManual;
+  if(xQueueSend(cloudQ,&e,0)!=pdTRUE)Serial.printf("Cloud queue full, missed #%lu\n",(unsigned long)e.seq);
+}
+int postCloud(const char *body){
+  esp_http_client_config_t opt{};
+  opt.url=CLOUD_URL;
+  opt.crt_bundle_attach=esp_crt_bundle_attach;
+  opt.timeout_ms=5500;
+  opt.disable_auto_redirect=true;
+  esp_http_client_handle_t client=esp_http_client_init(&opt);
+  if(!client)return -1;
+  char auth[80];
+  snprintf(auth,sizeof(auth),"Bearer %s",CLOUD_TOKEN);
+  int code=-1;
+  if(esp_http_client_set_method(client,HTTP_METHOD_POST)==ESP_OK &&
+     esp_http_client_set_header(client,"Authorization",auth)==ESP_OK &&
+     esp_http_client_set_header(client,"Content-Type","application/json")==ESP_OK &&
+     esp_http_client_set_post_field(client,body,strlen(body))==ESP_OK &&
+     esp_http_client_perform(client)==ESP_OK)
+    code=esp_http_client_get_status_code(client);
+  esp_http_client_cleanup(client);
+  return code;
+}
+void cloudTask(void*){
+  char boot[17]={},body[384];
+  CloudEvent e{};
+  bool pending=false;
+  int64_t nextBeat=0,nextEvent=0;
+  int retry=2;
+  for(;;){
+    vTaskDelay(pdMS_TO_TICKS(250));
+    if(WiFi.status()!=WL_CONNECTED || !ntpReady)continue;
+    if(!*boot)snprintf(boot,sizeof(boot),"%08lx%08lx",(unsigned long)esp_random(),(unsigned long)esp_random());
+    if(cloudUp()>=nextBeat){
+      unsigned long count=cloudCount.load();
+      snprintf(body,sizeof(body),
+        "{\"device_id\":\"ESP32_001\",\"boot_id\":\"%s\",\"kind\":\"heartbeat\",\"uptime_ms\":%lld,\"display_count\":%lu}",
+        boot,(long long)cloudUp(),count);
+      int rc=postCloud(body);
+      Serial.printf("Cloud heartbeat HTTP %d\n",rc);
+      nextBeat=cloudUp()+30000;
+    }
+    if(cloudUp()<nextEvent)continue;
+    if(!pending){
+      if(xQueueReceive(cloudQ,&e,0)!=pdTRUE)continue;
+      pending=true;
+      if(e.estimated)e.utc=cloudUTC()-(cloudUp()-e.up);
+    }
+    snprintf(body,sizeof(body),
+      "{\"device_id\":\"ESP32_001\",\"boot_id\":\"%s\",\"kind\":\"display\",\"uptime_ms\":%lld,"
+      "\"display_count\":%lu,\"triggered_at_ms\":%lld,\"distance_mm\":%u,\"source\":\"%s\",\"time_source\":\"%s\"}",
+      boot,(long long)e.up,(unsigned long)e.seq,(long long)e.utc,(unsigned)e.mm,
+      e.manual?"manual":"pir",e.estimated?"estimated":"ntp");
+    int rc=postCloud(body);
+    Serial.printf("Cloud display #%lu HTTP %d\n",(unsigned long)e.seq,rc);
+    if(rc==200 || rc==409 || rc==422){
+      if(rc!=200)Serial.println("Cloud event rejected, check settings and clock");
+      pending=false; retry=2;
+    }else{
+      nextEvent=cloudUp()+retry*1000LL;
+      retry=retry>=30?60:retry*2;
+    }
+  }
+}
+void startCloud(){
+  if(strncmp(CLOUD_URL,"https://",8)!=0 || strstr(CLOUD_URL,"example.com/") ||
+     strlen(CLOUD_TOKEN)!=64 || strspn(CLOUD_TOKEN,"0123456789abcdef")!=64){
+    Serial.println("Cloud disabled: set CLOUD_URL and CLOUD_TOKEN");
+    return;
+  }
+  cloudQ=xQueueCreate(64,sizeof(CloudEvent));
+  if(!cloudQ || xTaskCreatePinnedToCore(cloudTask,"cloud",12288,nullptr,1,nullptr,0)!=pdPASS){
+    if(cloudQ)vQueueDelete(cloudQ);
+    cloudQ=0;
+    Serial.println("Cloud task failed");
+  }
+}
+
+void drawPanel(){
+  Reading data;
+  Settings current;
+  if(xQueuePeek(latest,&data,0)!=pdTRUE || xQueuePeek(settingsQ,&current,0)!=pdTRUE)return;
+  bool welcome=data.welcome;
+  int view=welcome?4:editing=='A'?5:editing=='B'?6:pageNo;
+  if(view!=activeView){
+    activeView=view;
+    memset(screenCache,0,sizeof(screenCache));
+    tft.fillScreen(BG);
+    if(welcome){
+      int64_t up=cloudUp(),epoch=ntpReady?cloudUTC():0;
+      drawWelcome(current.message);
+      recordWelcome(data,up,epoch);
+      return;
+    }
+    tft.drawFastHLine(12,36,216,AQUA);
+  }
+  if(welcome)return;
+  char buf[40];
+  bool online=WiFi.status()==WL_CONNECTED && (uint32_t)WiFi.localIP()!=0;
+  bool hint=*uiMessage && (uint32_t)(millis()-messageAt)<2600;
+  if(editing){
+    snprintf(buf,sizeof(buf),"EDIT %c   cm",editing);
+    lineAt(0,10,2,AQUA,buf);
+    snprintf(buf,sizeof(buf),"A %d  B %d",current.a,current.b);
+    lineAt(1,50,2,INK,buf);
+    lineAt(2,79,6,GOLD,digitsUsed?digits:"---");
+    lineAt(3,140,2,AQUA,"# Clear   D Save");
+    lineAt(4,168,2,INK,"* Cancel");
+    lineAt(5,207,2,GOLD,hint?uiMessage:"2 <= A < B <= 400");
+    return;
+  }
+  if(view==0){
+    lineAt(0,10,2,AQUA,"01  NETWORK");
+    lineAt(1,52,2,INK,online?"WiFi connected":"WiFi connecting");
+    lineAt(2,88,2,GOLD,online?WiFi.localIP().toString().c_str():"IP --");
+    lineAt(3,124,2,INK,online?(serving?"HTTP port 80":"Web disabled"):"Local mode");
+    if(online)snprintf(buf,sizeof(buf),"RSSI %ld dBm",(long)WiFi.RSSI());
+    else strcpy(buf,"RSSI --");
+    lineAt(4,160,2,DIM,buf);
+  }else if(view==1){
+    lineAt(0,10,2,AQUA,"02  SENSORS");
+    if(data.warmLeft)snprintf(buf,sizeof(buf),"Warmup %lu s",(unsigned long)data.warmLeft);
+    else strcpy(buf,data.locked?"PIR PAUSED":data.high?"PIR HIGH":"PIR READY");
+    lineAt(1,48,2,INK,buf);
+    if(data.cm>0)snprintf(buf,sizeof(buf),"%.1f cm",data.cm);else strcpy(buf,"-- cm");
+    lineAt(2,80,3,GOLD,buf);
+    snprintf(buf,sizeof(buf),"A %d  B %d cm",current.a,current.b);
+    lineAt(3,123,2,INK,buf);
+    lineAt(4,159,2,DIM,data.result);
+  }else{
+    lineAt(0,10,2,AQUA,"03  TIME  UTC+8");
+    // SNTP 使用 UTC；仅在显示时加 8 小时，跨日也由 gmtime_r 处理。
+    time_t now=time(nullptr)+8*3600;
+    struct tm local={};
+    bool clockOK=online && ntpReady && gmtime_r(&now,&local)!=nullptr;
+    if(clockOK)strftime(buf,sizeof(buf),"%Y-%m-%d",&local);
+    else strcpy(buf,!online?"WiFi disconected":(uint32_t)(millis()-ntpStarted)<30000?"Syncing time...":"Time sync failed");
+    lineAt(1,61,2,INK,buf);
+    if(clockOK)strftime(buf,sizeof(buf),"%H:%M:%S",&local);else strcpy(buf,"--:--:--");
+    lineAt(2,101,4,GOLD,buf);
+    lineAt(3,159,2,DIM,clockOK?"BEIJING TIME":online?"NTP pending":"Offline");
+  }
+  lineAt(6,204,2,AQUA,hint?uiMessage:"A/B Edit   C Next");
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIR_IN,INPUT_PULLDOWN);
+  pinMode(TRIG_OUT,OUTPUT);
+  digitalWrite(TRIG_OUT,LOW);
+  pinMode(ECHO_IN,INPUT);
+  initText();
+  u8g2_GetU8x8(&validator)->display_info=&textInfo;
+  u8g2_SetupBuffer(&validator,checkBits,4,u8g2_ll_hvline_vertical_top_lsb,U8G2_R0);
+  u8g2_SetFont(&validator,u8g2_font_wqy16_t_gb2312);
+  storageReady=prefs.begin("localwifi",false);
+  Settings saved;
+  if(storageReady && prefs.getBytesLength("settings")==sizeof(saved) &&
+     prefs.getBytes("settings",&saved,sizeof(saved))==sizeof(saved) &&
+     saved.a>=2 && saved.a<saved.b && saved.b<=400 &&
+     memchr(saved.message,0,sizeof(saved.message)) && validMessage(saved.message)) cfg=saved;
+  else if(storageReady && prefs.getBytesLength("settings")==sizeof(OldSettings)){
+    OldSettings old;
+    if(prefs.getBytes("settings",&old,sizeof(old))==sizeof(old) &&
+       old.a>=2 && old.a<old.b && old.b<=400 &&
+       memchr(old.message,0,sizeof(old.message)) && validMessage(old.message)){
+      cfg.a=old.a;cfg.b=old.b;
+      strcpy(cfg.message,old.message);
+    }
+  }
+  editLock=xSemaphoreCreateMutex();
+  if(!editLock){Serial.println("Mutex failed");while(true)delay(1000);}
+  initKeypad();
+  settingsQ=xQueueCreate(1,sizeof(Settings));
+  if(!settingsQ){Serial.println("Settings queue failed");while(true)delay(1000);}
+  xQueueOverwrite(settingsQ,&cfg);
+  tft.init(240,240);
+  tft.setRotation(0);
+  tft.setTextWrap(false);
+  latest=xQueueCreate(1,sizeof(Reading));
+  if (!latest || xTaskCreatePinnedToCore(sensors,"sensor",6144,nullptr,2,nullptr,1)!=pdPASS) {
+    Serial.println("Sensor task failed");
+    while(true) delay(1000);
+  }
+  if(xTaskCreatePinnedToCore(networkTask,"wifiweb",10240,nullptr,1,nullptr,0)!=pdPASS)
+    Serial.println("Network task failed");
+  startCloud();
+  Serial.println("PIR warmup 30s. Send m for one manual test.");
+}
+
+
+void loop(){
+  Reading sample;
+  if(xQueuePeek(latest,&sample,0)==pdTRUE)handlePad(sample.welcome);
+  static uint32_t lastFrame=0;
+  if((uint32_t)(millis()-lastFrame)>=60){
+    lastFrame=millis();
+    drawPanel();
+  }
+  delay(4);
+}
